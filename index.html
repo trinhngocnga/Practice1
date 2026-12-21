@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Campus AI">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>Nhận diện vật thể Phenikaa Campus</title>
+<style>
+  *{box-sizing:border-box} html,body{margin:0;height:100%;background:#000;color:#fff;font-family:-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden}
+  #stage{position:fixed;inset:0} video{width:100%;height:100%;object-fit:contain;background:#000} #ov{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+  #top{position:fixed;top:0;left:0;right:0;padding:calc(env(safe-area-inset-top) + 10px) 12px 10px;background:linear-gradient(#000c,#0000)}
+  #label{font-size:24px;font-weight:700} #sub{font-size:12px;opacity:.85;margin-top:2px}
+  #bottom{position:fixed;bottom:0;left:0;right:0;padding:10px 12px calc(env(safe-area-inset-bottom) + 10px);background:linear-gradient(#0000,#000d)}
+  .row{display:flex;align-items:center;gap:6px;font-size:12px;margin:2px 0} .row span{width:112px} .bar{flex:1;height:8px;background:#fff2;border-radius:4px;overflow:hidden} .bar i{display:block;height:100%;width:0}
+  #ctl{display:flex;gap:6px;margin-top:8px;align-items:center;flex-wrap:wrap} button{background:#fff2;color:#fff;border:1px solid #fff4;border-radius:8px;padding:7px 10px;font-size:13px}
+  input[type=range]{flex:1;min-width:90px} #thv{font-size:12px;width:34px}
+</style>
+</head>
+<body>
+<div id="stage"><video id="v" playsinline muted autoplay></video><canvas id="ov"></canvas></div>
+<div id="top"><div id="label">Đang khởi động…</div><div id="sub"></div></div>
+<div id="bottom">
+  <div id="bars"></div>
+  <div id="ctl">
+    <button id="bMode">Chế độ: Nhanh</button><button id="bPause">Dừng</button><button id="bFlip">Đổi camera</button>
+    <input type="range" id="th" min="0.3" max="0.95" step="0.01"><span id="thv"></span>
+  </div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<script>
+const M=[0.485,0.456,0.406], S=[0.229,0.224,0.225];
+// PHẢI trùng với PLANS trong Cell 6 (Colab)
+const PLANS={
+  fast:[[1.0,[[.5,.5]]],[.7,[[.5,.5]]],[.45,[[.5,.5]]]],
+  full:[[1.0,[[.5,.5]]],[.7,[[.5,.5],[.3,.3],[.7,.3],[.3,.7],[.7,.7]]],
+        [.45,[[.5,.5],[.2,.2],[.8,.2],[.2,.8],[.8,.8],[.5,.2],[.5,.8],[.2,.5],[.8,.5]]]]
+};
+const VN={'light':'Bóng đèn','switch':'Công tắc','emergency light':'Đèn khẩn cấp','camera':'Camera','volume':'Loa','unknown':'Không xác định'};
+const PAL=['#facc15','#38bdf8','#f87171','#a78bfa','#4ade80','#9ca3af'];
+const $=id=>document.getElementById(id);
+const video=$('v'), ov=$('ov'), octx=ov.getContext('2d');
+let meta, session, CLASSES, K, UNK, BIG, TH, mode='fast', paused=false, facing='environment', hist=[], ema=null, bars=[];
+
+async function init(){
+  try{
+    if(typeof ort==='undefined') throw new Error('chưa tải được thư viện, cần có internet ở lần mở đầu tiên');
+    meta=await (await fetch('model_meta.json')).json();
+    CLASSES=meta.classes; K=CLASSES.length; UNK=CLASSES.indexOf('unknown'); BIG=meta.big;
+    TH=Math.min(0.7,Math.max(0.5,meta.thresh)); $('th').value=TH; $('thv').textContent=TH.toFixed(2);
+    ort.env.wasm.numThreads=1;
+    ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+    $('label').textContent='Đang tải mô hình…';
+    session=await ort.InferenceSession.create('model.onnx',{executionProviders:['wasm']});
+    CLASSES.forEach((c,i)=>{const r=document.createElement('div');r.className='row';r.innerHTML='<span>'+(VN[c]||c)+'</span><div class="bar"><i style="background:'+PAL[i%PAL.length]+'"></i></div>';$('bars').appendChild(r);bars.push(r.querySelector('i'));});
+    await startCam(); run();
+  }catch(e){ $('label').textContent='Lỗi'; $('sub').textContent=e.message; }
+}
+async function startCam(){
+  if(video.srcObject) video.srcObject.getTracks().forEach(t=>t.stop());
+  try{
+    video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:facing},width:{ideal:1280},height:{ideal:720}},audio:false});
+    await video.play();
+  }catch(e){ throw new Error('không mở được camera ('+e.name+'). Hãy mở bằng HTTPS và cho phép camera.'); }
+}
+function windows(W,H,m){
+  const s0=Math.min(W,H),out=[];
+  for(const [s,cs] of PLANS[m]){const L=Math.floor(s*s0);
+    for(const [fx,fy] of cs){out.push({x:Math.round(Math.min(Math.max(fx*W-L/2,0),W-L)),y:Math.round(Math.min(Math.max(fy*H-L/2,0),H-L)),L:L});}}
+  return out;
+}
+// cắt vùng rồi thu nhỏ từng bước 1/2 (gần với INTER_AREA khi train)
+const cA=document.createElement('canvas'),cB=document.createElement('canvas'),cO=document.createElement('canvas');
+const xA=cA.getContext('2d',{willReadFrequently:true}),xB=cB.getContext('2d',{willReadFrequently:true}),xO=cO.getContext('2d',{willReadFrequently:true});
+function crop(src,x,y,L){
+  let from=src,sx=x,sy=y,sl=L,toC=cA,toX=xA;
+  while(sl>=2*BIG){
+    const nl=Math.max(BIG,Math.floor(sl/2)); toC.width=nl; toC.height=nl; toX.imageSmoothingQuality='high';
+    toX.drawImage(from,sx,sy,sl,sl,0,0,nl,nl); from=toC; sx=0; sy=0; sl=nl;
+    if(toC===cA){toC=cB;toX=xB}else{toC=cA;toX=xA}
+  }
+  cO.width=BIG; cO.height=BIG; xO.imageSmoothingQuality='high'; xO.drawImage(from,sx,sy,sl,sl,0,0,BIG,BIG);
+  return xO.getImageData(0,0,BIG,BIG).data;
+}
+function fill(buf,i,d){
+  const n=BIG*BIG,o=i*3*n;
+  for(let j=0;j<n;j++){buf[o+j]=(d[4*j]/255-M[0])/S[0];buf[o+n+j]=(d[4*j+1]/255-M[1])/S[1];buf[o+2*n+j]=(d[4*j+2]/255-M[2])/S[2];}
+}
+function softmax(a){let m=-1e9;for(const v of a)if(v>m)m=v;const e=Array.from(a,v=>Math.exp(v-m));const s=e.reduce((x,y)=>x+y,0);return e.map(v=>v/s);}
+function iou(a,b){const x1=Math.max(a.x,b.x),y1=Math.max(a.y,b.y),x2=Math.min(a.x+a.L,b.x+b.L),y2=Math.min(a.y+a.L,b.y+b.L);const i=Math.max(0,x2-x1)*Math.max(0,y2-y1);return i/(a.L*a.L+b.L*b.L-i);}
+
+function analyze(P,ws){
+  const dets=[]; let bestW=0,bestObj=-1;
+  P.forEach((p,i)=>{
+    let am=0,mo=-1; for(let k=0;k<K;k++){if(p[k]>p[am])am=k; if(k!==UNK&&p[k]>mo)mo=p[k];}
+    if(mo>bestObj){bestObj=mo;bestW=i}
+    if(am!==UNK&&p[am]>=TH) dets.push({c:am,p:p[am],x:ws[i].x,y:ws[i].y,L:ws[i].L});
+  });
+  dets.sort((a,b)=>b.p-a.p);
+  const keep=[]; for(const d of dets){ if(keep.every(k=>iou(k,d)<0.3)) keep.push(d); if(keep.length>=3) break; }
+  return {keep:keep,pBest:P[bestW]};
+}
+function draw(dets,W,H){
+  const r=ov.getBoundingClientRect(),dpr=window.devicePixelRatio||1;
+  if(ov.width!==Math.round(r.width*dpr)){ov.width=Math.round(r.width*dpr);ov.height=Math.round(r.height*dpr);}
+  octx.setTransform(dpr,0,0,dpr,0,0); octx.clearRect(0,0,r.width,r.height);
+  const sc=Math.min(r.width/W,r.height/H),ox=(r.width-W*sc)/2,oy=(r.height-H*sc)/2;
+  octx.lineWidth=3; octx.font='bold 15px sans-serif';
+  for(const d of dets){
+    const x=ox+d.x*sc,y=oy+d.y*sc,l=d.L*sc,col=PAL[d.c%PAL.length],t=(VN[CLASSES[d.c]]||CLASSES[d.c])+' '+Math.round(d.p*100)+'%';
+    octx.strokeStyle=col; octx.strokeRect(x,y,l,l);
+    const w=octx.measureText(t).width+10; octx.fillStyle=col; octx.fillRect(x,Math.max(0,y-22),w,22); octx.fillStyle='#000'; octx.fillText(t,x+5,Math.max(16,y-6));
+  }
+}
+async function run(){
+  const buf=new Float32Array(15*3*BIG*BIG);
+  while(true){
+    await new Promise(r=>requestAnimationFrame(r));
+    if(paused||video.readyState<2||!video.videoWidth) continue;
+    try{
+      const t0=performance.now(),W=video.videoWidth,H=video.videoHeight,ws=windows(W,H,mode);
+      ws.forEach((w,i)=>fill(buf,i,crop(video,w.x,w.y,w.L)));
+      const out=await session.run({[session.inputNames[0]]:new ort.Tensor('float32',buf.subarray(0,ws.length*3*BIG*BIG),[ws.length,3,BIG,BIG])});
+      const lg=out[session.outputNames[0]].data;
+      const P=ws.map((_,i)=>softmax(lg.subarray(i*K,(i+1)*K)));
+      const res=analyze(P,ws), keep=res.keep, pBest=res.pBest;
+      hist.push(keep.length?keep[0].c:UNK); if(hist.length>5)hist.shift();
+      const cnt=new Array(K).fill(0); hist.forEach(c=>cnt[c]++);
+      let best=UNK,bc=0; for(let k=0;k<K;k++) if(k!==UNK&&cnt[k]>bc){bc=cnt[k];best=k}
+      const stable=bc>=2?best:UNK;
+      ema=ema?ema.map((v,i)=>0.5*v+0.5*pBest[i]):pBest;
+      ema.forEach((v,i)=>bars[i].style.width=(v*100).toFixed(0)+'%');
+      let gc=-1,gp=0; for(let k=0;k<K;k++) if(k!==UNK&&pBest[k]>gp){gp=pBest[k];gc=k}
+      $('label').textContent=stable===UNK?'Không thấy vật thể (unknown)':(VN[CLASSES[stable]]||CLASSES[stable])+' ('+CLASSES[stable]+')';
+      $('label').style.color=stable===UNK?'#9ca3af':PAL[stable%PAL.length];
+      $('sub').textContent=ws.length+' vùng · '+Math.round(performance.now()-t0)+' ms · ngưỡng '+TH.toFixed(2)+(gc>=0?' · gợi ý: '+(VN[CLASSES[gc]]||CLASSES[gc])+' '+Math.round(gp*100)+'%':'');
+      draw(keep,W,H);
+    }catch(e){ $('sub').textContent='Lỗi: '+e.message; await new Promise(r=>setTimeout(r,800)); }
+  }
+}
+$('bMode').onclick=()=>{mode=mode==='fast'?'full':'fast'; hist=[]; $('bMode').textContent='Chế độ: '+(mode==='fast'?'Nhanh':'Quét kỹ');};
+$('bPause').onclick=()=>{paused=!paused; $('bPause').textContent=paused?'Tiếp tục':'Dừng';};
+$('bFlip').onclick=async()=>{facing=facing==='environment'?'user':'environment'; try{await startCam();}catch(e){$('sub').textContent=e.message;}};
+$('th').oninput=e=>{TH=parseFloat(e.target.value); $('thv').textContent=TH.toFixed(2); hist=[];};
+if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+init();
+</script>
+</body>
+</html>
