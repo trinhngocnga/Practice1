@@ -1,4 +1,4 @@
-const CACHE = 'campus-20261221-160409';
+const CACHE = 'campus-v3';
 const CORE = ['./', 'index.html', 'model.onnx', 'model_meta.json', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(CORE)).then(() => self.skipWaiting()));
