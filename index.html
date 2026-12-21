@@ -15,7 +15,7 @@
   *{box-sizing:border-box} html,body{margin:0;height:100%;background:#000;color:#fff;font-family:-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden}
   #stage{position:fixed;inset:0} video{width:100%;height:100%;object-fit:contain;background:#000} #ov{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
   #top{position:fixed;top:0;left:0;right:0;padding:calc(env(safe-area-inset-top) + 10px) 12px 10px;background:linear-gradient(#000c,#0000)}
-  #label{font-size:24px;font-weight:700} #sub{font-size:12px;opacity:.85;margin-top:2px}
+  #label{font-size:24px;font-weight:700} #sub{font-size:12px;opacity:.85;margin-top:2px;word-break:break-word}
   #bottom{position:fixed;bottom:0;left:0;right:0;padding:10px 12px calc(env(safe-area-inset-bottom) + 10px);background:linear-gradient(#0000,#000d)}
   .row{display:flex;align-items:center;gap:6px;font-size:12px;margin:2px 0} .row span{width:112px} .bar{flex:1;height:8px;background:#fff2;border-radius:4px;overflow:hidden} .bar i{display:block;height:100%;width:0}
   #ctl{display:flex;gap:6px;margin-top:8px;align-items:center;flex-wrap:wrap} button{background:#fff2;color:#fff;border:1px solid #fff4;border-radius:8px;padding:7px 10px;font-size:13px}
@@ -32,7 +32,6 @@
     <input type="range" id="th" min="0.3" max="0.95" step="0.01"><span id="thv"></span>
   </div>
 </div>
-<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
 <script>
 const M=[0.485,0.456,0.406], S=[0.229,0.224,0.225];
 // PHẢI trùng với PLANS trong Cell 6 (Colab)
@@ -45,18 +44,42 @@ const VN={'light':'Bóng đèn','switch':'Công tắc','emergency light':'Đèn 
 const PAL=['#facc15','#38bdf8','#f87171','#a78bfa','#4ade80','#9ca3af'];
 const $=id=>document.getElementById(id);
 const video=$('v'), ov=$('ov'), octx=ov.getContext('2d');
-let meta, session, CLASSES, K, UNK, BIG, TH, mode='fast', paused=false, facing='environment', hist=[], ema=null, bars=[];
+let ORT, meta, session, CLASSES, K, UNK, BIG, TH, mode='fast', paused=false, facing='environment', hist=[], ema=null, bars=[], backendInfo='';
+
+// Có thể ép phiên bản thư viện bằng địa chỉ, ví dụ: ...github.io/Practice1/?ort=1.16.3
+const QS=new URLSearchParams(location.search);
+const ORT_VERSIONS=(QS.get('ort')||'1.17.3,1.20.1,1.16.3').split(',').map(s=>s.trim()).filter(Boolean);
+
+function loadScript(src){
+  return new Promise((res,rej)=>{const s=document.createElement('script');s.src=src;s.onload=res;s.onerror=()=>rej(new Error('không tải được '+src+' (cần có internet ở lần mở đầu)'));document.head.appendChild(s);});
+}
+async function createSession(){
+  $('label').textContent='Đang tải mô hình…';
+  const modelBuf=new Uint8Array(await (await fetch('model.onnx')).arrayBuffer());
+  const plans=ORT_VERSIONS.map(v=>({v:v,ep:'wasm'})); plans.push({v:ORT_VERSIONS[0],ep:'webgl'});
+  const errs=[];
+  for(const p of plans){
+    try{
+      $('sub').textContent='Thử onnxruntime '+p.v+' ('+p.ep+')…';
+      const key='__ort_'+p.v;
+      if(!window[key]){ try{delete window.ort;}catch(_){} await loadScript('https://cdn.jsdelivr.net/npm/onnxruntime-web@'+p.v+'/dist/ort.min.js'); window[key]=window.ort; }
+      ORT=window[key];
+      ORT.env.wasm.numThreads=1; ORT.env.wasm.proxy=false;
+      ORT.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@'+p.v+'/dist/';
+      const s=await ORT.InferenceSession.create(modelBuf,{executionProviders:[p.ep],graphOptimizationLevel:'basic',enableCpuMemArena:false,enableMemPattern:false});
+      backendInfo='ORT '+p.v+' ('+p.ep+')';
+      return s;
+    }catch(e){ errs.push(p.v+'/'+p.ep+': '+(e.message||e)); }
+  }
+  throw new Error('không chạy được mô hình trên máy này. '+errs.join(' | '));
+}
 
 async function init(){
   try{
-    if(typeof ort==='undefined') throw new Error('chưa tải được thư viện, cần có internet ở lần mở đầu tiên');
     meta=await (await fetch('model_meta.json')).json();
     CLASSES=meta.classes; K=CLASSES.length; UNK=CLASSES.indexOf('unknown'); BIG=meta.big;
     TH=Math.min(0.7,Math.max(0.5,meta.thresh)); $('th').value=TH; $('thv').textContent=TH.toFixed(2);
-    ort.env.wasm.numThreads=1;
-    ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
-    $('label').textContent='Đang tải mô hình…';
-    session=await ort.InferenceSession.create('model.onnx',{executionProviders:['wasm']});
+    session=await createSession();
     CLASSES.forEach((c,i)=>{const r=document.createElement('div');r.className='row';r.innerHTML='<span>'+(VN[c]||c)+'</span><div class="bar"><i style="background:'+PAL[i%PAL.length]+'"></i></div>';$('bars').appendChild(r);bars.push(r.querySelector('i'));});
     await startCam(); run();
   }catch(e){ $('label').textContent='Lỗi'; $('sub').textContent=e.message; }
@@ -64,9 +87,9 @@ async function init(){
 async function startCam(){
   if(video.srcObject) video.srcObject.getTracks().forEach(t=>t.stop());
   try{
-    video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:facing},width:{ideal:1280},height:{ideal:720}},audio:false});
+    video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:facing},width:{ideal:960},height:{ideal:540}},audio:false});
     await video.play();
-  }catch(e){ throw new Error('không mở được camera ('+e.name+'). Hãy mở bằng HTTPS và cho phép camera.'); }
+  }catch(e){ throw new Error('không mở được camera ('+e.name+'). Hãy mở bằng Safari/Chrome qua HTTPS và cho phép camera.'); }
 }
 function windows(W,H,m){
   const s0=Math.min(W,H),out=[];
@@ -74,17 +97,19 @@ function windows(W,H,m){
     for(const [fx,fy] of cs){out.push({x:Math.round(Math.min(Math.max(fx*W-L/2,0),W-L)),y:Math.round(Math.min(Math.max(fy*H-L/2,0),H-L)),L:L});}}
   return out;
 }
-// cắt vùng rồi thu nhỏ từng bước 1/2 (gần với INTER_AREA khi train)
+// cắt vùng rồi thu nhỏ từng bước 1/2 (gần với INTER_AREA khi train); chỉ đổi kích thước canvas khi cần (tiết kiệm bộ nhớ trên iPhone)
 const cA=document.createElement('canvas'),cB=document.createElement('canvas'),cO=document.createElement('canvas');
 const xA=cA.getContext('2d',{willReadFrequently:true}),xB=cB.getContext('2d',{willReadFrequently:true}),xO=cO.getContext('2d',{willReadFrequently:true});
 function crop(src,x,y,L){
   let from=src,sx=x,sy=y,sl=L,toC=cA,toX=xA;
   while(sl>=2*BIG){
-    const nl=Math.max(BIG,Math.floor(sl/2)); toC.width=nl; toC.height=nl; toX.imageSmoothingQuality='high';
-    toX.drawImage(from,sx,sy,sl,sl,0,0,nl,nl); from=toC; sx=0; sy=0; sl=nl;
+    const nl=Math.max(BIG,Math.floor(sl/2));
+    if(toC.width!==nl){toC.width=nl;toC.height=nl;}
+    toX.imageSmoothingQuality='high'; toX.drawImage(from,sx,sy,sl,sl,0,0,nl,nl); from=toC; sx=0; sy=0; sl=nl;
     if(toC===cA){toC=cB;toX=xB}else{toC=cA;toX=xA}
   }
-  cO.width=BIG; cO.height=BIG; xO.imageSmoothingQuality='high'; xO.drawImage(from,sx,sy,sl,sl,0,0,BIG,BIG);
+  if(cO.width!==BIG){cO.width=BIG;cO.height=BIG;}
+  xO.imageSmoothingQuality='high'; xO.drawImage(from,sx,sy,sl,sl,0,0,BIG,BIG);
   return xO.getImageData(0,0,BIG,BIG).data;
 }
 function fill(buf,i,d){
@@ -125,7 +150,7 @@ async function run(){
     try{
       const t0=performance.now(),W=video.videoWidth,H=video.videoHeight,ws=windows(W,H,mode);
       ws.forEach((w,i)=>fill(buf,i,crop(video,w.x,w.y,w.L)));
-      const out=await session.run({[session.inputNames[0]]:new ort.Tensor('float32',buf.subarray(0,ws.length*3*BIG*BIG),[ws.length,3,BIG,BIG])});
+      const out=await session.run({[session.inputNames[0]]:new ORT.Tensor('float32',buf.subarray(0,ws.length*3*BIG*BIG),[ws.length,3,BIG,BIG])});
       const lg=out[session.outputNames[0]].data;
       const P=ws.map((_,i)=>softmax(lg.subarray(i*K,(i+1)*K)));
       const res=analyze(P,ws), keep=res.keep, pBest=res.pBest;
@@ -138,7 +163,7 @@ async function run(){
       let gc=-1,gp=0; for(let k=0;k<K;k++) if(k!==UNK&&pBest[k]>gp){gp=pBest[k];gc=k}
       $('label').textContent=stable===UNK?'Không thấy vật thể (unknown)':(VN[CLASSES[stable]]||CLASSES[stable])+' ('+CLASSES[stable]+')';
       $('label').style.color=stable===UNK?'#9ca3af':PAL[stable%PAL.length];
-      $('sub').textContent=ws.length+' vùng · '+Math.round(performance.now()-t0)+' ms · ngưỡng '+TH.toFixed(2)+(gc>=0?' · gợi ý: '+(VN[CLASSES[gc]]||CLASSES[gc])+' '+Math.round(gp*100)+'%':'');
+      $('sub').textContent=backendInfo+' · '+ws.length+' vùng · '+Math.round(performance.now()-t0)+' ms · ngưỡng '+TH.toFixed(2)+(gc>=0?' · gợi ý: '+(VN[CLASSES[gc]]||CLASSES[gc])+' '+Math.round(gp*100)+'%':'');
       draw(keep,W,H);
     }catch(e){ $('sub').textContent='Lỗi: '+e.message; await new Promise(r=>setTimeout(r,800)); }
   }
