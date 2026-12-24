@@ -1,1 +1,1 @@
-{"classes": ["light", "switch", "emergency light", "camera", "volume", "unknown"], "big": 160, "thresh": 0.35}
+{"classes": ["light", "switch", "emergency light", "camera", "volume", "unknown"], "big": 160, "thresh": 0.8999999999999999}
