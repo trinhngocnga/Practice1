@@ -19,7 +19,7 @@
   #bottom{position:fixed;bottom:0;left:0;right:0;padding:10px 12px calc(env(safe-area-inset-bottom) + 10px);background:linear-gradient(#0000,#000d)}
   .row{display:flex;align-items:center;gap:6px;font-size:12px;margin:2px 0} .row span{width:112px} .bar{flex:1;height:8px;background:#fff2;border-radius:4px;overflow:hidden} .bar i{display:block;height:100%;width:0}
   #ctl{display:flex;gap:6px;margin-top:8px;align-items:center;flex-wrap:wrap} button{background:#fff2;color:#fff;border:1px solid #fff4;border-radius:8px;padding:7px 10px;font-size:13px}
-  input[type=range]{flex:1;min-width:90px} #thv{font-size:12px;width:34px}
+  input[type=range]{flex:1;min-width:90px} #thv{font-size:12px;width:44px}
 </style>
 </head>
 <body>
@@ -29,14 +29,14 @@
   <div id="bars"></div>
   <div id="ctl">
     <button id="bMode">Chế độ: Nhanh</button><button id="bPause">Dừng</button><button id="bFlip">Đổi camera</button>
-    <input type="range" id="th" min="0.3" max="0.95" step="0.01"><span id="thv"></span>
+    <input type="range" id="th" min="0.5" max="1.6" step="0.05"><span id="thv"></span>
   </div>
 </div>
 <script>
 const M=[0.485,0.456,0.406], S=[0.229,0.224,0.225];
-const RATIO=3;      // lớp vật thể phải lớn hơn unknown ít nhất 3 lần
-const SUPPORT=0.6;  // vùng thứ hai "đồng ý" cần đạt ít nhất 60% ngưỡng
-// PHẢI trùng với PLANS trong Cell 6 (Colab)
+const RATIO=2;      // lớp vật thể phải lớn hơn unknown ít nhất 2 lần
+const SUPPORT=0.6;  // vùng thứ hai "đồng ý" cần đạt ít nhất 60% ngưỡng của lớp
+// PHẢI trùng với PLANS trong Cell 7 (Colab)
 const PLANS={
   fast:[[1.0,[[.5,.5]]],[.7,[[.5,.5]]],[.45,[[.5,.5]]]],
   full:[[1.0,[[.5,.5]]],[.7,[[.5,.5],[.3,.3],[.7,.3],[.3,.7],[.7,.7]]],
@@ -46,7 +46,8 @@ const VN={'light':'Bóng đèn','switch':'Công tắc','emergency light':'Đèn 
 const PAL=['#facc15','#38bdf8','#f87171','#a78bfa','#4ade80','#9ca3af'];
 const $=id=>document.getElementById(id);
 const video=$('v'), ov=$('ov'), octx=ov.getContext('2d');
-let ORT, meta, session, CLASSES, K, UNK, BIG, TH, mode='fast', paused=false, facing='environment', hist=[], ema=null, bars=[], backendInfo='';
+let ORT, meta, session, CLASSES, K, UNK, BIG, TC, MULT=1, mode='fast', paused=false, facing='environment', hist=[], ema=null, bars=[], backendInfo='';
+function thr(c){return Math.min(0.95,Math.max(0.2,TC[c]*MULT));}   // ngưỡng riêng của từng lớp, nhân với độ khắt khe
 
 // Có thể ép phiên bản thư viện bằng địa chỉ, ví dụ: ...github.io/Practice1/?ort=1.16.3
 const QS=new URLSearchParams(location.search);
@@ -80,7 +81,8 @@ async function init(){
   try{
     meta=await (await fetch('model_meta.json')).json();
     CLASSES=meta.classes; K=CLASSES.length; UNK=CLASSES.indexOf('unknown'); BIG=meta.big;
-    TH=Math.min(0.85,Math.max(0.6,meta.thresh)); $('th').value=TH; $('thv').textContent=TH.toFixed(2);
+    TC=(meta.thresh_cls&&meta.thresh_cls.length===K)?meta.thresh_cls:CLASSES.map(()=>meta.thresh||0.6);
+    $('th').value=MULT; $('thv').textContent='×'+MULT.toFixed(2);
     session=await createSession();
     CLASSES.forEach((c,i)=>{const r=document.createElement('div');r.className='row';r.innerHTML='<span>'+(VN[c]||c)+'</span><div class="bar"><i style="background:'+PAL[i%PAL.length]+'"></i></div>';$('bars').appendChild(r);bars.push(r.querySelector('i'));});
     await startCam(); run();
@@ -126,11 +128,11 @@ function analyze(P,ws){
   P.forEach((p,i)=>{
     let am=0,mo=-1; for(let k=0;k<K;k++){if(p[k]>p[am])am=k; if(k!==UNK&&p[k]>mo)mo=p[k];}
     if(mo>bestObj){bestObj=mo;bestW=i}
-    // vùng "ủng hộ" một lớp vật thể: lớp đó đứng đầu, vượt unknown rõ rệt, và đạt ít nhất SUPPORT*ngưỡng
-    if(am!==UNK&&p[am]>=SUPPORT*TH&&p[am]>=RATIO*p[UNK]) cand.push({c:am,p:p[am],x:ws[i].x,y:ws[i].y,L:ws[i].L});
+    // vùng "ủng hộ" một lớp vật thể: lớp đó đứng đầu, vượt unknown rõ rệt, và đạt ít nhất SUPPORT * ngưỡng của lớp
+    if(am!==UNK&&p[am]>=SUPPORT*thr(am)&&p[am]>=RATIO*p[UNK]) cand.push({c:am,p:p[am],x:ws[i].x,y:ws[i].y,L:ws[i].L});
   });
-  // một khung chỉ được vẽ khi đạt đủ ngưỡng VÀ có ít nhất một vùng khác (cùng lớp, chồng lên nhau) cũng ủng hộ
-  const dets=cand.filter(d=>d.p>=TH&&cand.some(e=>e!==d&&e.c===d.c&&iou(d,e)>0.15));
+  // một khung chỉ được vẽ khi đạt đủ ngưỡng của lớp VÀ có ít nhất một vùng khác (cùng lớp, chồng lên nhau) cũng ủng hộ
+  const dets=cand.filter(d=>d.p>=thr(d.c)&&cand.some(e=>e!==d&&e.c===d.c&&iou(d,e)>0.15));
   dets.sort((a,b)=>b.p-a.p);
   const keep=[]; for(const d of dets){ if(keep.every(k=>iou(k,d)<0.3)) keep.push(d); if(keep.length>=3) break; }
   return {keep:keep,pBest:P[bestW],bw:ws[bestW]};
@@ -169,7 +171,7 @@ async function run(){
       let gc=-1,gp=0; for(let k=0;k<K;k++) if(k!==UNK&&pBest[k]>gp){gp=pBest[k];gc=k}
       $('label').textContent=stable===UNK?'Không thấy vật thể (unknown)':(VN[CLASSES[stable]]||CLASSES[stable])+' ('+CLASSES[stable]+')';
       $('label').style.color=stable===UNK?'#9ca3af':PAL[stable%PAL.length];
-      $('sub').textContent=backendInfo+' · '+ws.length+' vùng · '+Math.round(performance.now()-t0)+' ms · ngưỡng '+TH.toFixed(2)+(gc>=0?' · gợi ý: '+(VN[CLASSES[gc]]||CLASSES[gc])+' '+Math.round(gp*100)+'%':'');
+      $('sub').textContent=backendInfo+' · '+ws.length+' vùng · '+Math.round(performance.now()-t0)+' ms · độ khắt khe ×'+MULT.toFixed(2)+(gc>=0?' · gợi ý: '+(VN[CLASSES[gc]]||CLASSES[gc])+' '+Math.round(gp*100)+'%':'');
       const weak=(!keep.length&&gc>=0&&gp>=0.25)?[{c:gc,p:gp,x:res.bw.x,y:res.bw.y,L:res.bw.L,weak:true}]:[];
       draw(keep.length?keep:weak,W,H);
     }catch(e){ $('sub').textContent='Lỗi: '+e.message; await new Promise(r=>setTimeout(r,800)); }
@@ -178,7 +180,7 @@ async function run(){
 $('bMode').onclick=()=>{mode=mode==='fast'?'full':'fast'; hist=[]; $('bMode').textContent='Chế độ: '+(mode==='fast'?'Nhanh':'Quét kỹ');};
 $('bPause').onclick=()=>{paused=!paused; $('bPause').textContent=paused?'Tiếp tục':'Dừng';};
 $('bFlip').onclick=async()=>{facing=facing==='environment'?'user':'environment'; try{await startCam();}catch(e){$('sub').textContent=e.message;}};
-$('th').oninput=e=>{TH=parseFloat(e.target.value); $('thv').textContent=TH.toFixed(2); hist=[];};
+$('th').oninput=e=>{MULT=parseFloat(e.target.value); $('thv').textContent='×'+MULT.toFixed(2); hist=[];};
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 init();
 </script>
